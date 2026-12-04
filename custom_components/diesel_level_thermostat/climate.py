@@ -132,6 +132,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._start_recovery_reported = False
         self._selected_level_entity: str | None = None
         self._heating_cycle: bool | None = None
+        self._restart_at_minimum = False
+        self._restart_temperature: float | None = None
         self._shutdown_pending = False
         self._shutdown_block_reason: str | None = None
         self._last_control_error: str | None = None
@@ -436,6 +438,16 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         """Coalesce state bursts without adding a timer or delaying control."""
         if self._removed:
             return
+        if (
+            self._restart_temperature is not None
+            and event is not None
+            and event.data.get("entity_id") == self.config[CONF_HEATER_POWER]
+            and (old_power := event.data.get("old_state")) is not None
+            and old_power.state == STATE_ON
+            and (new_power := event.data.get("new_state")) is not None
+            and new_power.state == STATE_OFF
+        ):
+            self._clear_minimum_restart()
         if self._is_source_on():
             self._power_on_pending = False
             self._start_recovery_reported = False
@@ -484,9 +496,11 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             temperature = self._finite_number(temperature)
             if temperature is None or not self.min_temp <= temperature <= self.max_temp:
                 raise HomeAssistantError("Target temperature is outside the supported range")
+            if temperature != self._target_temperature:
+                self._clear_minimum_restart()
             self._target_temperature = temperature
             self.async_write_ha_state()
-            await self._async_control()
+            await self._async_control(automatic=False)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Change virtual heating demand."""
@@ -494,6 +508,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             raise HomeAssistantError("Only Heat and Off are supported")
         if self._removed:
             return
+        self._clear_minimum_restart()
         if hvac_mode != self._hvac_mode:
             self._heating_cycle = None if hvac_mode == HVACMode.HEAT else False
         self._hvac_mode = hvac_mode
@@ -512,7 +527,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                         + (self._shutdown_block_reason or "source unavailable")
                     )
         else:
-            await self._async_control(retry_start=True)
+            await self._async_control(retry_start=True, automatic=False)
         if not self._removed:
             self.async_write_ha_state()
 
@@ -524,7 +539,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         """Disable virtual heating demand."""
         await self.async_set_hvac_mode(HVACMode.OFF)
 
-    async def _async_control(self, *, retry_start: bool = False) -> None:
+    async def _async_control(self, *, retry_start: bool = False, automatic: bool = True) -> None:
         """Apply current demand; recheck it after every awaited level write."""
         task = asyncio.current_task()
         self._control_tasks.add(task)
@@ -538,6 +553,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     return
                 mode = self.hass.states.get(self.config[CONF_RUNNING_MODE])
                 if not mode or not self._is_level_mode(mode.state):
+                    self._clear_minimum_restart()
                     return
                 if self._safety_blocked():
                     await self._turn_source_off("configured safety input is active or unavailable")
@@ -548,15 +564,37 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                         "room temperature feedback is unavailable or invalid"
                     )
                     return
-                if not self._source_ready():
-                    await self._turn_source_off("source level feedback is invalid or unavailable")
+                if unavailable := self._source_unavailable_reason():
+                    await self._turn_source_off(
+                        "source level feedback is invalid or unavailable",
+                        preserve_minimum_restart=(
+                            unavailable == "source_burnoff_active_or_unavailable"
+                        ),
+                    )
                     return
                 if self._target_temperature is None:
                     return
                 control_temperature = self._to_celsius(temperature)
                 control_target = self._to_celsius(self._target_temperature)
+                was_heating = self._heating_cycle is True
                 if not self._heat_required(temperature):
-                    await self._turn_source_off("temperature switching threshold reached")
+                    if (
+                        automatic
+                        and was_heating
+                        and self._hysteresis()
+                        and self._is_source_on()
+                        and self._source_level() == DEFAULT_MIN_LEVEL
+                    ):
+                        self._restart_at_minimum = True
+                        self._restart_temperature = None
+                    await self._turn_source_off(
+                        "temperature switching threshold reached", preserve_minimum_restart=True
+                    )
+                    return
+                if self._restart_at_minimum and self._shutdown_pending and self._is_source_on():
+                    await self._turn_source_off(
+                        "pending temperature shutdown", preserve_minimum_restart=True
+                    )
                     return
                 self._shutdown_pending = False
                 self._shutdown_block_reason = None
@@ -567,9 +605,23 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     max_level=self._source_level_count(),
                     proportional_band=DEFAULT_PROPORTIONAL_BAND,
                 )
+                if self._restart_at_minimum:
+                    if self._is_source_on():
+                        previous = self._restart_temperature
+                        if previous is None or control_temperature < previous:
+                            self._clear_minimum_restart()
+                        else:
+                            self._restart_temperature = control_temperature
+                    if self._restart_at_minimum:
+                        demand_level = DEFAULT_MIN_LEVEL
                 # A service call yields to Off, sensor updates, mode changes and
                 # removal. Its old demand is never permission to start later.
-                snapshot = (temperature, self._target_temperature, self._hysteresis())
+                snapshot = (
+                    temperature,
+                    self._target_temperature,
+                    self._hysteresis(),
+                    self._restart_at_minimum,
+                )
                 written = await self._set_source_level(demand_level)
                 if written is None:
                     return
@@ -587,6 +639,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     self.current_temperature,
                     self._target_temperature,
                     self._hysteresis(),
+                    self._restart_at_minimum,
                 ):
                     return
                 if self._is_source_on():
@@ -596,6 +649,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     self._start_recovery_reported = False
                     self._power_on_pending = True
                     self._power_on_in_flight = True
+                    if self._restart_at_minimum:
+                        self._restart_temperature = control_temperature
                     try:
                         await self._call_source("switch", "turn_on", self.config[CONF_HEATER_POWER])
                     except HomeAssistantError:
@@ -624,6 +679,10 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     self.async_write_ha_state()
         finally:
             self._control_tasks.discard(task)
+
+    def _clear_minimum_restart(self) -> None:
+        self._restart_at_minimum = False
+        self._restart_temperature = None
 
     def _hysteresis(self) -> float | None:
         """Return the configured Celsius delta, rejecting invalid saved values."""
@@ -727,11 +786,15 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         level = self.hass.states.get(self._level_entity_id())
         return bool(level and level.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN))
 
-    async def _turn_source_off(self, reason: str) -> bool:
+    async def _turn_source_off(
+        self, reason: str, *, preserve_minimum_restart: bool = False
+    ) -> bool:
         """Request normal shutdown, retaining a blocked demand for source events."""
         if self._removed:
             return False
         self._heating_cycle = False
+        if not preserve_minimum_restart:
+            self._clear_minimum_restart()
         # A temporary source lock can block a queued retry without canceling
         # Heat. Preserve the recovery signal until demand can be rechecked.
         if self._hvac_mode == HVACMode.OFF:

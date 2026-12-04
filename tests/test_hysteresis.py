@@ -382,3 +382,113 @@ async def test_setup_persists_selected_hysteresis():
         )
     assert result["type"] == "create_entry"
     assert result["data"]["temperature_hysteresis"] == 1.2
+
+
+@pytest.mark.parametrize("previous_level", [1, 2])
+async def test_hysteresis_restarts_at_minimum_only_after_minimum_shutdown(previous_level):
+    h, services = controller()
+    h.config["temperature_hysteresis"] = 1
+    h._heating_cycle = True
+    states = h.hass.states._states
+    states["switch.heater_power"] = entity("on")
+    states["fan.heater_level"] = entity("on", percentage=previous_level * 10)
+    room(h, 21)
+    await h._async_control()
+    assert calls(services) == [("switch", "turn_off")]
+
+    states["switch.heater_power"] = entity("off")
+    states["fan.heater_level"] = entity("on", percentage=50)
+    room(h, 19)
+    services.async_call.reset_mock()
+    await h._async_control()
+    assert calls(services) == [("fan", "set_percentage"), ("switch", "turn_on")]
+    staged = services.async_call.await_args_list[0].args[2]["percentage"]
+    assert (staged == 10) is (previous_level == 1)
+
+    if previous_level != 1:
+        return
+    states["switch.heater_power"] = entity("on")
+    states["fan.heater_level"] = entity("on", percentage=10)
+    services.async_call.reset_mock()
+    for reading in (19, 19.1, 19.1):
+        room(h, reading)
+        await h._async_control()
+    services.async_call.assert_not_awaited()
+
+    room(h, 18.9)
+    await h._async_control()
+    assert calls(services) == [("fan", "set_percentage")]
+    assert services.async_call.await_args.args[2]["percentage"] > 10
+
+
+@pytest.mark.parametrize("guard", ["on", "unavailable", "missing", "disabled"])
+async def test_minimum_restart_waits_for_burnoff_guard(source, guard):
+    h, services, rows = source
+    h.config["temperature_hysteresis"] = 1
+    h._heating_cycle = True
+    states = h.hass.states._states
+    states["switch.heater_power"] = entity("on")
+    states["number.level"] = entity("1", min=1, max=10, step=1)
+    room(h, 21)
+    await h._async_control()
+    assert calls(services) == [("switch", "turn_off")]
+
+    states["switch.heater_power"] = entity("off")
+    states["number.level"] = entity("5", min=1, max=10, step=1)
+    if guard == "missing":
+        del states["binary_sensor.burnoff"]
+    elif guard == "disabled":
+        rows["binary_sensor.burnoff"].disabled_by = "user"
+    else:
+        states["binary_sensor.burnoff"] = entity(guard)
+    room(h, 19)
+    services.async_call.reset_mock()
+    await h._async_control()
+    services.async_call.assert_not_awaited()
+
+    rows["binary_sensor.burnoff"].disabled_by = None
+    states["binary_sensor.burnoff"] = entity("off")
+    await h._async_control()
+    assert calls(services) == [("number", "set_value"), ("switch", "turn_on")]
+    assert services.async_call.await_args_list[0].args[2]["value"] == 1
+
+
+@pytest.mark.parametrize("intervention", ["target", "manual_heat"])
+async def test_manual_intervention_clears_automatic_minimum_restart(intervention):
+    h, services = controller()
+    h.config["temperature_hysteresis"] = 1
+    h._heating_cycle = True
+    states = h.hass.states._states
+    states["switch.heater_power"] = entity("on")
+    states["fan.heater_level"] = entity("on", percentage=10)
+    room(h, 21)
+    await h._async_control()
+    states["switch.heater_power"] = entity("off")
+    room(h, 18)
+    services.async_call.reset_mock()
+    if intervention == "target":
+        await h.async_set_temperature(temperature=21)
+    else:
+        await h.async_turn_on()
+    assert calls(services) == [("fan", "set_percentage"), ("switch", "turn_on")]
+    assert services.async_call.await_args_list[0].args[2]["percentage"] > 10
+
+
+async def test_minimum_restart_does_not_start_until_shutdown_is_confirmed():
+    h, services = controller()
+    h.config["temperature_hysteresis"] = 1
+    h._heating_cycle = True
+    states = h.hass.states._states
+    states["switch.heater_power"] = entity("on")
+    states["fan.heater_level"] = entity("on", percentage=10)
+    room(h, 21)
+    await h._async_control()
+    room(h, 19)
+    services.async_call.reset_mock()
+    await h._async_control()
+    assert calls(services) == [("switch", "turn_off")]
+
+    states["switch.heater_power"] = entity("off")
+    services.async_call.reset_mock()
+    await h._async_control()
+    assert calls(services) == [("switch", "turn_on")]
