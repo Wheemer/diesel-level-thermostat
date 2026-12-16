@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 from homeassistant.components.climate import (
@@ -131,6 +132,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._control_dirty = False
         self._power_on_pending = False
         self._power_on_in_flight = False
+        self._start_request_finished_at: datetime | None = None
         self._start_recovery_reported = False
         self._selected_level_entity: str | None = None
         self._heating_cycle: bool | None = None
@@ -438,7 +440,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
     @callback
     def _async_source_changed(self, event: Event | None) -> None:
         """Coalesce state bursts without adding a timer or delaying control."""
-        if self._removed:
+        if self._removed or getattr(self.hass, "is_stopping", False) is True:
             return
         if (
             self._restart_temperature is not None
@@ -547,7 +549,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._control_tasks.add(task)
         try:
             async with self._control_lock:
-                if self._removed:
+                if self._removed or getattr(self.hass, "is_stopping", False) is True:
                     return
                 if self._hvac_mode != HVACMode.HEAT:
                     if self._shutdown_pending:
@@ -655,7 +657,12 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                 if self._is_source_on():
                     self._power_on_pending = False
                     self._start_recovery_reported = False
-                elif not self._power_on_pending or retry_start or self._start_recovery_reported:
+                elif (
+                    not self._power_on_pending
+                    or retry_start
+                    or self._start_recovery_reported
+                    or self._fresh_standby_after_start()
+                ):
                     self._start_recovery_reported = False
                     self._power_on_pending = True
                     self._power_on_in_flight = True
@@ -667,6 +674,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                         self._power_on_pending = False
                         raise
                     finally:
+                        self._start_request_finished_at = datetime.now(UTC)
                         self._power_on_in_flight = False
                     if self._is_source_on():
                         self._power_on_pending = False
@@ -693,6 +701,27 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
     def _clear_minimum_restart(self) -> None:
         self._restart_at_minimum = False
         self._restart_temperature = None
+
+    def _fresh_standby_after_start(self) -> bool:
+        """Retry only after later source reports still show Off and Standby."""
+        finished = self._start_request_finished_at
+        if finished is None or self._power_on_in_flight:
+            return False
+        power = self.hass.states.get(self.config[CONF_HEATER_POWER])
+        if power is None or power.state != STATE_OFF:
+            return False
+        steps = [
+            self.hass.states.get(entity_id)
+            for entity_id in self._source_telemetry
+            if entity_id.endswith("_running_step")
+        ]
+        if len(steps) != 1 or steps[0] is None or steps[0].state != "Standby":
+            return False
+        reports = [getattr(state, "last_reported", None) for state in (power, steps[0])]
+        return all(
+            isinstance(reported, datetime) and reported.tzinfo is not None and reported > finished
+            for reported in reports
+        )
 
     def _hysteresis(self) -> float | None:
         """Return the configured Celsius delta, rejecting invalid saved values."""
@@ -864,7 +893,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
 
     async def _call_source(self, domain: str, service: str, entity_id: str, **data: Any) -> None:
         """Call a source entity through Home Assistant's public service API."""
-        if self._removed:
+        if self._removed or getattr(self.hass, "is_stopping", False) is True:
             return
         await self.hass.services.async_call(
             domain, service, {"entity_id": entity_id, **data}, blocking=True
