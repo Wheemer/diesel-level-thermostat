@@ -222,12 +222,12 @@ async def test_restart_restores_cycle_even_while_unavailable(cycle):
     assert (("switch", "turn_on") in calls(services)) is cycle
 
 
-def test_setup_and_options_show_zero_default_and_boxed_band():
+def test_setup_and_options_show_half_degree_default_and_boxed_band():
     flow = ConfigFlow()
     flow._source_data = {"room_temperature": "sensor.room_temperature"}
     for schema in (flow._telemetry_schema(), options_schema("sensor.room_temperature")):
         marker = next(k for k in schema.schema if str(k) == "temperature_hysteresis")
-        assert marker.default() == 0
+        assert marker.default() == 0.5
         assert schema.schema[marker].config == {"min": 0, "max": 5, "step": 0.1, "mode": "box"}
 
 
@@ -492,3 +492,25 @@ async def test_minimum_restart_does_not_start_until_shutdown_is_confirmed():
     services.async_call.reset_mock()
     await h._async_control()
     assert calls(services) == [("switch", "turn_on")]
+
+
+async def test_unconfigured_default_ignores_small_target_crossings():
+    h, services = controller()
+    h.config.pop("temperature_hysteresis", None)
+    h._target_temperature = 19
+    assert h._hysteresis() == 0.5
+    for temperature in (18.99, 19.32, 18.94, 19.26):
+        room(h, temperature)
+        await h._async_control()
+    services.async_call.assert_not_awaited()
+    room(h, 18.5)
+    await h._async_control()
+    assert ("switch", "turn_on") in calls(services)
+    h.hass.states._states["switch.heater_power"] = entity("on")
+    services.async_call.reset_mock()
+    room(h, 19.32)
+    await h._async_control()
+    assert ("switch", "turn_off") not in calls(services)
+    room(h, 19.5)
+    await h._async_control()
+    assert ("switch", "turn_off") in calls(services)

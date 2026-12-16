@@ -13,6 +13,7 @@ from homeassistant.helpers import selector
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
+    CONF_AUTOMATIC_LEVEL_CONTROL,
     CONF_ENTITY_REGISTRY_IDS,
     CONF_FAULT_SENSOR,
     CONF_LEVEL_MODE_VALUE,
@@ -20,6 +21,7 @@ from .const import (
     CONF_ROOM_TEMPERATURE_OFFSET,
     CONF_SOURCE_DEVICE_ID,
     CONF_TEMPERATURE_HYSTERESIS,
+    DEFAULT_AUTOMATIC_LEVEL_CONTROL,
     DEFAULT_LEVEL_MODE_VALUE,
     DEFAULT_ROOM_TEMPERATURE_OFFSET,
     DEFAULT_TEMPERATURE_HYSTERESIS,
@@ -69,6 +71,7 @@ def options_schema(
     offset: float = DEFAULT_ROOM_TEMPERATURE_OFFSET,
     repair_entities: dict[str, str | None] | None = None,
     hysteresis: float = DEFAULT_TEMPERATURE_HYSTERESIS,
+    automatic_level_control: bool = DEFAULT_AUTOMATIC_LEVEL_CONTROL,
 ) -> vol.Schema:
     """Build the primary room-feedback options schema."""
     return vol.Schema(
@@ -83,6 +86,9 @@ def options_schema(
             vol.Required(CONF_TEMPERATURE_HYSTERESIS, default=hysteresis): _number_selector(
                 0, 5, 0.1
             ),
+            vol.Required(
+                CONF_AUTOMATIC_LEVEL_CONTROL, default=automatic_level_control
+            ): selector.BooleanSelector(),
             **{
                 vol.Optional(key): _entity_selector(
                     "binary_sensor" if key == CONF_FAULT_SENSOR else "sensor",
@@ -270,6 +276,9 @@ class DieselLevelThermostatOptionsFlow(config_entries.OptionsFlow):
             saved.get(CONF_ROOM_TEMPERATURE_OFFSET, DEFAULT_ROOM_TEMPERATURE_OFFSET),
             repair_entities=repairs,
             hysteresis=saved.get(CONF_TEMPERATURE_HYSTERESIS, DEFAULT_TEMPERATURE_HYSTERESIS),
+            automatic_level_control=saved.get(
+                CONF_AUTOMATIC_LEVEL_CONTROL, DEFAULT_AUTOMATIC_LEVEL_CONTROL
+            ),
         )
         if user_input is not None:
             errors = feedback_errors(user_input, self.hass)

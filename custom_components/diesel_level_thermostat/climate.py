@@ -35,6 +35,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
+    CONF_AUTOMATIC_LEVEL_CONTROL,
     CONF_CASE_TEMPERATURE,
     CONF_EXHAUST_TEMPERATURE,
     CONF_FAULT_SENSOR,
@@ -51,6 +52,7 @@ from .const import (
     CONF_SOURCE_DEVICE_ID,
     CONF_TEMPERATURE_HYSTERESIS,
     CONF_VOLTAGE_SENSOR,
+    DEFAULT_AUTOMATIC_LEVEL_CONTROL,
     DEFAULT_MIN_LEVEL,
     DEFAULT_PROPORTIONAL_BAND,
     DEFAULT_ROOM_TEMPERATURE_OFFSET,
@@ -551,6 +553,11 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     if self._shutdown_pending:
                         await self._turn_source_off("pending virtual Off request")
                     return
+                automatic_level = self.config.get(
+                    CONF_AUTOMATIC_LEVEL_CONTROL, DEFAULT_AUTOMATIC_LEVEL_CONTROL
+                )
+                if not automatic_level:
+                    self._clear_minimum_restart()
                 mode = self.hass.states.get(self.config[CONF_RUNNING_MODE])
                 if not mode or not self._is_level_mode(mode.state):
                     self._clear_minimum_restart()
@@ -580,6 +587,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                 if not self._heat_required(temperature):
                     if (
                         automatic
+                        and automatic_level
                         and was_heating
                         and self._hysteresis()
                         and self._is_source_on()
@@ -598,31 +606,33 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     return
                 self._shutdown_pending = False
                 self._shutdown_block_reason = None
-                demand_level = target_level(
-                    current_temperature=control_temperature,
-                    target_temperature=control_target,
-                    min_level=DEFAULT_MIN_LEVEL,
-                    max_level=self._source_level_count(),
-                    proportional_band=DEFAULT_PROPORTIONAL_BAND,
-                )
-                if self._restart_at_minimum:
-                    if self._is_source_on():
-                        previous = self._restart_temperature
-                        if previous is None or control_temperature < previous:
-                            self._clear_minimum_restart()
-                        else:
-                            self._restart_temperature = control_temperature
+                if automatic_level:
+                    demand_level = target_level(
+                        current_temperature=control_temperature,
+                        target_temperature=control_target,
+                        min_level=DEFAULT_MIN_LEVEL,
+                        max_level=self._source_level_count(),
+                        proportional_band=DEFAULT_PROPORTIONAL_BAND,
+                    )
                     if self._restart_at_minimum:
-                        demand_level = DEFAULT_MIN_LEVEL
-                # A service call yields to Off, sensor updates, mode changes and
-                # removal. Its old demand is never permission to start later.
+                        if self._is_source_on():
+                            previous = self._restart_temperature
+                            if previous is None or control_temperature < previous:
+                                self._clear_minimum_restart()
+                            else:
+                                self._restart_temperature = control_temperature
+                        if self._restart_at_minimum:
+                            demand_level = DEFAULT_MIN_LEVEL
                 snapshot = (
                     temperature,
                     self._target_temperature,
                     self._hysteresis(),
                     self._restart_at_minimum,
                 )
-                written = await self._set_source_level(demand_level)
+                if automatic_level:
+                    written = await self._set_source_level(demand_level)
+                else:
+                    written = self._level_write_snapshot()
                 if written is None:
                     return
                 if self._removed or self._hvac_mode != HVACMode.HEAT:

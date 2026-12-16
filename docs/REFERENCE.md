@@ -92,8 +92,8 @@ at or above 5°C selects maximum output; a small positive gap selects level 1 (u
 to 0.5°C below target with ten stages). All control math uses Celsius, including
 on Fahrenheit installations.
 
-With the default **0°C hysteresis**, at or above target it requests the source's
-normal Power-off command and can request startup again below target. A configurable
+With the default **0.5°C hysteresis**, heating starts 0.5°C below target and
+requests normal shutdown 0.5°C above target. Selecting 0°C switches at the target. A configurable
 hysteresis of 0–5°C is available in setup and Options. With a value of 1°C and
 a 20°C target, heating starts at or below 19°C and stops at or above 21°C.
 Between those limits it keeps the current heating cycle; an idle heater stays
@@ -148,3 +148,5 @@ automation.
 
 For development information, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
+
+When Automatic level control is disabled, the thermostat retains the heater's selected level and controls normal startup and shutdown from room temperature.

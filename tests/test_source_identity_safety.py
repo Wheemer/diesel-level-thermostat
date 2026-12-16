@@ -252,6 +252,7 @@ async def test_normal_options_hide_resolved_optional_sensors(monkeypatch):
         "room_temperature",
         "room_temperature_offset",
         "temperature_hysteresis",
+        "automatic_level_control",
     }
 
 

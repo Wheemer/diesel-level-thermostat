@@ -49,12 +49,14 @@ installation with Power, Running Mode, and a compatible Heater Level fan or Leve
 
 Put the heater in **Level Mode**, then select **Heat** and a target temperature
 on the new thermostat. It selects the output from the temperature gap, reducing
-levels toward the target. With the default 0°C hysteresis it requests normal shutdown at target; selecting
+levels toward the target. With the default 0.5°C hysteresis it starts 0.5°C below target
+and requests normal shutdown 0.5°C above target; selecting
 **Off** disables automatic heating. The heater remains responsible for cooldown.
 
-Change the room sensor, offset, and hysteresis during setup or through configuration options.
+Change the room sensor, offset, hysteresis, and automatic level control through configuration options.
+Turn off automatic level control to keep the level you select on the heater.
 The offset is in Celsius and affects only this thermostat’s feedback. Hysteresis defaults
-to 0°C; see the [control reference](docs/REFERENCE.md#control-policy) for switching thresholds.
+to 0.5°C; see the [control reference](docs/REFERENCE.md#control-policy) for switching thresholds.
 
 The heater’s native Temperature Mode remains under the original integration.
 This thermostat is unavailable outside Level Mode.

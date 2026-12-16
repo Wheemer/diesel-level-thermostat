@@ -46,6 +46,7 @@ def entity(state: str, **attributes: object) -> SimpleNamespace:
 def controller(*, mode: str = "Level Mode", voltage: str | None = None):
     """Build a controller backed by Diesel Heater's public entities."""
     data = {
+        "temperature_hysteresis": 0.0,  # Exact-target regression scenarios.
         CONF_ROOM_TEMPERATURE: "sensor.room_temperature",
         CONF_HEATER_POWER: "switch.heater_power",
         CONF_HEATER_LEVEL: "fan.heater_level",
