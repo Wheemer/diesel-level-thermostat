@@ -46,8 +46,8 @@ async def test_zero_preserves_exact_target_switching(explicit):
 @pytest.mark.parametrize(
     "unit,target,lower,upper,middle",
     [
-        ("°C", 20, 19, 21, 20),
-        ("°F", 68, 66.2, 69.8, 68),
+        ("°C", 20, 19, 20, 19.5),
+        ("°F", 68, 66.2, 68, 67.1),
     ],
 )
 async def test_complete_cycle_and_delayed_power_report(unit, target, lower, upper, middle):
@@ -88,7 +88,7 @@ async def test_initial_cycle_uses_confirmed_power_inside_band(powered, expected)
     h, services = controller()
     h.config["temperature_hysteresis"] = 1
     h.hass.states._states["switch.heater_power"] = entity("on" if powered else "off")
-    room(h, 20)
+    room(h, 19.5)
     await h._async_control()
     assert h._heating_cycle is expected
     assert ("switch", "turn_on") not in calls(services)
@@ -107,7 +107,7 @@ async def test_levels_still_follow_original_target_and_actual_stage_count(count)
     await h._async_control()
     assert h._heating_cycle is True
     services.async_call.reset_mock()
-    room(h, 20.5)
+    room(h, 19.5)
     await h._async_control()
     assert calls(services) == [("fan", "set_percentage")]
     assert services.async_call.await_args.args[2]["percentage"] == int(100 / count)
@@ -191,7 +191,7 @@ async def test_crossing_upper_threshold_during_write_does_not_leave_stale_start(
 
 
 @pytest.mark.parametrize("cycle", [True, False])
-async def test_restart_restores_cycle_even_while_unavailable(cycle):
+async def test_restart_ignores_saved_cycle_when_physical_heater_is_off(cycle):
     h, services = controller()
     h.config["temperature_hysteresis"] = 1
     h._heating_cycle = cycle
@@ -203,7 +203,7 @@ async def test_restart_restores_cycle_even_while_unavailable(cycle):
     restored.async_get_last_state = AsyncMock(return_value=saved)
     restored.async_on_remove = MagicMock()
     h.hass.states._states["fan.heater_level"] = entity("on", percentage=10)
-    room(h, 20)
+    room(h, 19.5)
     with (
         patch(
             "custom_components.diesel_level_thermostat.climate.source_device_id", return_value=None
@@ -218,11 +218,11 @@ async def test_restart_restores_cycle_even_while_unavailable(cycle):
         ),
     ):
         await restored.async_added_to_hass()
-    assert restored._heating_cycle is cycle
-    assert (("switch", "turn_on") in calls(services)) is cycle
+    assert restored._heating_cycle is False
+    assert ("switch", "turn_on") not in calls(services)
 
 
-def test_setup_and_options_show_half_degree_default_and_boxed_band():
+def test_setup_and_options_show_quarter_degree_offset_and_boxed_band():
     flow = ConfigFlow()
     flow._source_data = {"room_temperature": "sensor.room_temperature"}
     for schema in (flow._telemetry_schema(), options_schema("sensor.room_temperature")):
@@ -260,7 +260,7 @@ async def test_actual_source_events_retain_cycle_without_timers():
     h, services = controller()
     h.config["temperature_hysteresis"] = 1
     h.hass.async_create_task = asyncio.create_task
-    for temperature, power in ((19, "off"), (20.5, "on"), (21, "on"), (20, "off")):
+    for temperature, power in ((19, "off"), (19.5, "on"), (20, "on"), (19.5, "off")):
         room(h, temperature)
         h.hass.states._states["switch.heater_power"] = entity(power)
         h._async_source_changed(None)
@@ -494,12 +494,12 @@ async def test_minimum_restart_does_not_start_until_shutdown_is_confirmed():
     assert calls(services) == [("switch", "turn_on")]
 
 
-async def test_unconfigured_default_ignores_small_target_crossings():
+async def test_default_band_stops_at_target_and_restarts_half_degree_below():
     h, services = controller()
     h.config.pop("temperature_hysteresis", None)
     h._target_temperature = 19
     assert h._hysteresis() == 0.5
-    for temperature in (18.99, 19.32, 18.94, 19.26):
+    for temperature in (18.99, 18.8, 18.51):
         room(h, temperature)
         await h._async_control()
     services.async_call.assert_not_awaited()
@@ -508,9 +508,9 @@ async def test_unconfigured_default_ignores_small_target_crossings():
     assert ("switch", "turn_on") in calls(services)
     h.hass.states._states["switch.heater_power"] = entity("on")
     services.async_call.reset_mock()
-    room(h, 19.32)
+    room(h, 18.99)
     await h._async_control()
     assert ("switch", "turn_off") not in calls(services)
-    room(h, 19.5)
+    room(h, 19)
     await h._async_control()
     assert ("switch", "turn_off") in calls(services)

@@ -136,8 +136,10 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._start_recovery_reported = False
         self._selected_level_entity: str | None = None
         self._heating_cycle: bool | None = None
+        self._restore_cycle_pending = False
         self._restart_at_minimum = False
         self._restart_temperature: float | None = None
+        self._shutdown_request_finished_at: datetime | None = None
         self._shutdown_pending = False
         self._shutdown_block_reason: str | None = None
         self._last_control_error: str | None = None
@@ -345,6 +347,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
 
     async def async_added_to_hass(self) -> None:
         """Restore user state and subscribe to selected source telemetry."""
+        self._restore_cycle_pending = True
         if old_state := await self.async_get_last_state():
             restored_mode = old_state.attributes.get("control_hvac_mode", old_state.state)
             waiting_for_start = old_state.attributes.get("shutdown_waiting_for_start") is True
@@ -354,9 +357,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             self._power_on_pending = self._shutdown_pending and waiting_for_start
             if restored_mode in (HVACMode.HEAT, HVACMode.OFF):
                 self._hvac_mode = HVACMode(restored_mode)
-            cycle = old_state.attributes.get("heating_cycle")
-            if self._hvac_mode == HVACMode.HEAT and isinstance(cycle, bool):
-                self._heating_cycle = cycle
+            # Saved demand does not prove the physical heater is still running.
+            self._heating_cycle = None
             restored = self._finite_number(
                 old_state.attributes.get(
                     "control_target_temperature", old_state.attributes.get(ATTR_TEMPERATURE)
@@ -419,6 +421,10 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                 self.hass, sorted(set(watched)), self._async_source_changed
             )
         )
+        if getattr(self.hass, "is_running", True) is False:
+            self.async_on_remove(
+                self.hass.bus.async_listen_once("homeassistant_started", self._async_source_changed)
+            )
         try:
             await self._async_control()
         except HomeAssistantError as err:
@@ -551,6 +557,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             async with self._control_lock:
                 if self._removed or getattr(self.hass, "is_stopping", False) is True:
                     return
+                if getattr(self.hass, "is_running", True) is False:
+                    return
                 if self._hvac_mode != HVACMode.HEAT:
                     if self._shutdown_pending:
                         await self._turn_source_off("pending virtual Off request")
@@ -585,6 +593,9 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     return
                 control_temperature = self._to_celsius(temperature)
                 control_target = self._to_celsius(self._target_temperature)
+                if self._restore_cycle_pending:
+                    self._heating_cycle = None
+                    self._restore_cycle_pending = False
                 was_heating = self._heating_cycle is True
                 if not self._heat_required(temperature):
                     if (
@@ -740,9 +751,9 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         target = self._to_celsius(self._target_temperature)
         # Unit conversion can put an exact Fahrenheit boundary a few ulps
         # below its Celsius equivalent. Only absorb numerical roundoff.
-        at_upper = band > 0 and math.isclose(current, target + band, rel_tol=0, abs_tol=1e-9)
+        at_upper = band > 0 and math.isclose(current, target, rel_tol=0, abs_tol=1e-9)
         at_lower = band > 0 and math.isclose(current, target - band, rel_tol=0, abs_tol=1e-9)
-        if current >= target + band or at_upper:
+        if current >= target or at_upper:
             self._heating_cycle = False
         elif current < target - band or at_lower:
             self._heating_cycle = True
@@ -860,6 +871,17 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                 # Keep watching for a delayed ignition without repeating Off
                 # against the same reported Off state.
                 return True
+        reported = getattr(power, "last_reported", None)
+        if (
+            self._shutdown_pending
+            and self._shutdown_request_finished_at is not None
+            and isinstance(reported, datetime)
+            and reported.tzinfo is not None
+            and reported <= self._shutdown_request_finished_at
+            and self._shutdown_block_reason != "source_shutdown_failed"
+        ):
+            # Coalesced room/telemetry events must not repeat an accepted Off.
+            return True
         self._shutdown_pending = True
         if not self._can_request_source_shutdown():
             self._shutdown_block_reason = (
@@ -878,6 +900,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         _LOGGER.info("Requesting source heater shutdown: %s", reason)
         try:
             await self._call_source("switch", "turn_off", self.config[CONF_HEATER_POWER])
+            self._shutdown_request_finished_at = datetime.now(UTC)
         except HomeAssistantError:
             self._shutdown_block_reason = "source_shutdown_failed"
             raise

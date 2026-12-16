@@ -149,6 +149,10 @@ async def test_real_ha_platform_keeps_entity_after_missing_startup_service(tmp_p
         await hass.async_block_till_done()
         state = hass.states.get(h.entity_id)
         assert state is not None
+        assert state.attributes["last_control_error"] is None
+        await hass.async_start()
+        await hass.async_block_till_done()
+        state = hass.states.get(h.entity_id)
         assert state.attributes["last_control_error"]
         commands = []
 

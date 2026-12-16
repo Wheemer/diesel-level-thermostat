@@ -25,9 +25,9 @@ It adds a separate climate entity under its own integration and device.
 ## Features
 
 - 🌡️ Adjusts heating levels as the room approaches your target temperature.
-- 🔄 Requests normal shutdown and startup using an optional temperature hysteresis.
+- 🔄 Requests normal shutdown and startup using an configurable cold tolerance.
 - 📡 Uses the heater’s temperature sensor or an external room sensor.
-- ⚙️ Offers an editable room sensor, local temperature offset, and hysteresis.
+- ⚙️ Offers an editable room sensor, local temperature offset, and cold tolerance.
 - 🛡️ Respects the source integration’s burn-off locks and normal shutdown controls.
 
 ## Installation
@@ -49,14 +49,14 @@ installation with Power, Running Mode, and a compatible Heater Level fan or Leve
 
 Put the heater in **Level Mode**, then select **Heat** and a target temperature
 on the new thermostat. It selects the output from the temperature gap, reducing
-levels toward the target. With the default 0.5°C hysteresis it starts 0.5°C below target
-and requests normal shutdown 0.5°C above target; selecting
+levels toward the target. With the default 0.5°C cold tolerance it starts 0.5°C below target
+and requests normal shutdown at target; selecting
 **Off** disables automatic heating. The heater remains responsible for cooldown.
 
-Change the room sensor, offset, hysteresis, and automatic level control through configuration options.
+Change the room sensor, offset, cold tolerance, and automatic level control through configuration options.
 Turn off automatic level control to keep the level you select on the heater.
-The offset is in Celsius and affects only this thermostat’s feedback. Hysteresis defaults
-to 0.5°C; see the [control reference](docs/REFERENCE.md#control-policy) for switching thresholds.
+The offset is in Celsius and affects only this thermostat’s feedback. Cold tolerance defaults
+to 0.5°C below target; see the [control reference](docs/REFERENCE.md#control-policy) for switching thresholds.
 
 The heater’s native Temperature Mode remains under the original integration.
 This thermostat is unavailable outside Level Mode.
