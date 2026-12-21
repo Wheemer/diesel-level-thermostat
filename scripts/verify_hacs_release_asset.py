@@ -22,10 +22,6 @@ BRAND_ASSETS = {
     "brand/icon@2x.png": (512, 512),
     "brand/logo.png": (256, 256),
     "brand/logo@2x.png": (512, 512),
-    "brand/dark_icon.png": (256, 256),
-    "brand/dark_icon@2x.png": (512, 512),
-    "brand/dark_logo.png": (256, 256),
-    "brand/dark_logo@2x.png": (512, 512),
 }
 
 
