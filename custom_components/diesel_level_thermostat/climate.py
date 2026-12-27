@@ -77,6 +77,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Debounce lost room feedback without controlling from a stale temperature.
 _TEMPERATURE_LOSS_GRACE_SECONDS = 30.0
+_FAULT_LOSS_GRACE_SECONDS = 30.0
 
 
 async def async_setup_entry(
@@ -130,6 +131,10 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._source_telemetry: tuple[str, ...] = ()
         self._burnoff_guard_required = bool(self.config.get(CONF_SOURCE_BURNOFF_GUARD_REQUIRED))
         self._removed = False
+        self._fault_feedback_healthy = False
+        self._fault_loss_generation = 0
+        self._fault_loss_deadline: float | None = None
+        self._fault_loss_handle: asyncio.TimerHandle | None = None
         self._room_feedback_seen = False
         self._room_loss_generation = 0
         self._room_loss_deadline: float | None = None
@@ -473,6 +478,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         """Stop owned work before removal; never dispatch a late source command."""
         self._removed = True
         self._cancel_room_loss_check()
+        self._cancel_fault_loss_check()
         tasks = self._control_tasks - {asyncio.current_task()}
         for task in tasks:
             task.cancel()
@@ -496,6 +502,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         ):
             self._clear_minimum_restart()
         self._room_temperature_loss_requires_shutdown()
+        self._fault_feedback_requires_shutdown()
         self._clear_shutdown_after_standby()
         if self._is_source_on():
             self._power_on_pending = False
@@ -563,6 +570,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._hvac_mode = hvac_mode
         if hvac_mode == HVACMode.OFF:
             self._cancel_room_loss_check()
+            self._cancel_fault_loss_check()
         if hvac_mode == HVACMode.HEAT:
             self._shutdown_pending = False
             self._shutdown_block_reason = None
@@ -676,7 +684,9 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                             "room temperature feedback is unavailable or invalid"
                         )
                     return
-                if unavailable := self._source_unavailable_reason():
+                if not self._fault_feedback_missing() and (
+                    unavailable := self._source_unavailable_reason()
+                ):
                     await self._turn_source_off(
                         "source level feedback is invalid or unavailable",
                         preserve_minimum_restart=(
@@ -711,6 +721,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     await self._turn_source_off(
                         "pending temperature shutdown", preserve_minimum_restart=True
                     )
+                    return
+                if self._fault_feedback_missing():
                     return
                 self._shutdown_pending = False
                 self._shutdown_block_reason = None
@@ -754,6 +766,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                 if self.current_temperature is None:
                     if self._room_temperature_loss_requires_shutdown():
                         await self._turn_source_off("feedback changed during control")
+                    return
+                if self._fault_feedback_missing():
                     return
                 if not self._source_ready() or written != self._level_write_snapshot():
                     return
@@ -952,7 +966,12 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
 
     async def _set_source_level(self, level: int) -> tuple | None:
         """Revalidate the selected public backend immediately before its write."""
-        if not self._source_ready() or self._safety_blocked() or self.current_temperature is None:
+        if (
+            not self._source_ready()
+            or self._safety_blocked()
+            or self._fault_feedback_missing()
+            or self.current_temperature is None
+        ):
             return None
         entity_id = self._level_entity_id()
         count = level_count(self.hass, entity_id)
@@ -1072,13 +1091,75 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             domain, service, {"entity_id": entity_id, **data}, blocking=True
         )
 
+    def _cancel_fault_loss_check(self) -> None:
+        self._fault_loss_generation += 1
+        if self._fault_loss_handle is not None:
+            self._fault_loss_handle.cancel()
+            self._fault_loss_handle = None
+        self._fault_loss_deadline = None
+
+    @callback
+    def _async_fault_loss_expired(self, generation: int) -> None:
+        if generation != self._fault_loss_generation:
+            return
+        self._fault_loss_handle = None
+        if self._fault_loss_deadline is not None:
+            loop = asyncio.get_running_loop()
+            remaining = self._fault_loss_deadline - loop.time()
+            if remaining > 0:
+                self._fault_loss_handle = loop.call_later(
+                    remaining, lambda: self._async_fault_loss_expired(generation)
+                )
+                return
+        self._async_source_changed(None)
+
+    def _fault_feedback_missing(self) -> bool:
+        """Require current healthy feedback before any start or level write."""
+        sensor = self.config.get(CONF_FAULT_SENSOR)
+        if not sensor:
+            return False
+        state = self.hass.states.get(sensor)
+        return state is None or state.state != STATE_OFF or state.attributes.get("restored") is True
+
+    def _fault_feedback_requires_shutdown(self) -> bool:
+        """Separate a confirmed fault from a bounded gap after healthy feedback."""
+        sensor = self.config.get(CONF_FAULT_SENSOR)
+        if not sensor:
+            self._fault_feedback_healthy = False
+            self._cancel_fault_loss_check()
+            return False
+        state = self.hass.states.get(sensor)
+        if state is not None and state.state == STATE_ON:
+            self._fault_feedback_healthy = False
+            self._cancel_fault_loss_check()
+            return True
+        if not self._fault_feedback_missing():
+            self._fault_feedback_healthy = True
+            self._cancel_fault_loss_check()
+            return False
+        transient = (
+            state is None
+            or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            or state.attributes.get("restored") is True
+        )
+        if not transient or not self._fault_feedback_healthy or self._hvac_mode != HVACMode.HEAT:
+            if not transient:
+                self._fault_feedback_healthy = False
+            self._cancel_fault_loss_check()
+            return True
+        loop = asyncio.get_running_loop()
+        if self._fault_loss_deadline is None:
+            self._fault_loss_deadline = loop.time() + _FAULT_LOSS_GRACE_SECONDS
+            generation = self._fault_loss_generation
+            self._fault_loss_handle = loop.call_later(
+                _FAULT_LOSS_GRACE_SECONDS,
+                lambda: self._async_fault_loss_expired(generation),
+            )
+        return loop.time() >= self._fault_loss_deadline
+
     def _safety_blocked(self) -> bool:
         """Return true for a selected fault or configured telemetry limit."""
-        fault_sensor = self.config.get(CONF_FAULT_SENSOR)
-        if fault_sensor and (
-            not (state := self.hass.states.get(fault_sensor))
-            or state.state in (STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN)
-        ):
+        if self._fault_feedback_requires_shutdown():
             return True
         return any(
             (
