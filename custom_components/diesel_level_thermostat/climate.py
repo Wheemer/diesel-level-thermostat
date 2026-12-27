@@ -75,6 +75,9 @@ from .source import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Debounce lost room feedback without controlling from a stale temperature.
+_TEMPERATURE_LOSS_GRACE_SECONDS = 30.0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -127,6 +130,10 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._source_telemetry: tuple[str, ...] = ()
         self._burnoff_guard_required = bool(self.config.get(CONF_SOURCE_BURNOFF_GUARD_REQUIRED))
         self._removed = False
+        self._room_feedback_seen = False
+        self._room_loss_generation = 0
+        self._room_loss_deadline: float | None = None
+        self._room_loss_handle: asyncio.TimerHandle | None = None
         self._control_tasks: set[asyncio.Task] = set()
         self._event_task: asyncio.Task | None = None
         self._control_dirty = False
@@ -168,6 +175,9 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
     @property
     def current_temperature(self) -> float | None:
         """Return the selected room temperature with its local correction."""
+        room_state = self.hass.states.get(self.config[CONF_ROOM_TEMPERATURE])
+        if room_state is not None and room_state.attributes.get("restored") is True:
+            return None
         temperature = self._temperature_from_entity(self.config[CONF_ROOM_TEMPERATURE])
         if temperature is None:
             return None
@@ -462,6 +472,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
     async def async_will_remove_from_hass(self) -> None:
         """Stop owned work before removal; never dispatch a late source command."""
         self._removed = True
+        self._cancel_room_loss_check()
         tasks = self._control_tasks - {asyncio.current_task()}
         for task in tasks:
             task.cancel()
@@ -484,6 +495,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             and new_power.state == STATE_OFF
         ):
             self._clear_minimum_restart()
+        self._room_temperature_loss_requires_shutdown()
         self._clear_shutdown_after_standby()
         if self._is_source_on():
             self._power_on_pending = False
@@ -549,6 +561,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         if hvac_mode != self._hvac_mode:
             self._heating_cycle = None if hvac_mode == HVACMode.HEAT else False
         self._hvac_mode = hvac_mode
+        if hvac_mode == HVACMode.OFF:
+            self._cancel_room_loss_check()
         if hvac_mode == HVACMode.HEAT:
             self._shutdown_pending = False
             self._shutdown_block_reason = None
@@ -576,6 +590,57 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         """Disable virtual heating demand."""
         await self.async_set_hvac_mode(HVACMode.OFF)
 
+    def _cancel_room_loss_check(self) -> None:
+        self._room_loss_generation += 1
+        if self._room_loss_handle is not None:
+            self._room_loss_handle.cancel()
+            self._room_loss_handle = None
+        self._room_loss_deadline = None
+
+    @callback
+    def _async_room_loss_expired(self, generation: int) -> None:
+        if generation != self._room_loss_generation:
+            return
+        self._room_loss_handle = None
+        # Event-loop callbacks may run slightly before their monotonic deadline.
+        if self._room_loss_deadline is not None:
+            loop = asyncio.get_running_loop()
+            remaining = self._room_loss_deadline - loop.time()
+            if remaining > 0:
+                self._room_loss_handle = loop.call_later(
+                    remaining, lambda: self._async_room_loss_expired(generation)
+                )
+                return
+        # The normal control path rechecks current feedback and every guard.
+        self._async_source_changed(None)
+
+    def _room_temperature_loss_requires_shutdown(self) -> bool:
+        """Bound a brief reporting gap; never use cached temperature for control."""
+        state = self.hass.states.get(self.config[CONF_ROOM_TEMPERATURE])
+        if self.current_temperature is not None:
+            self._cancel_room_loss_check()
+            if state is not None and state.attributes.get("restored") is not True:
+                self._room_feedback_seen = True
+            return False
+        # Malformed values/configuration are not a transient reporting gap.
+        transient = (
+            state is None
+            or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            or state.attributes.get("restored") is True
+        )
+        if not transient or not self._room_feedback_seen or self._hvac_mode != HVACMode.HEAT:
+            self._cancel_room_loss_check()
+            return True
+        loop = asyncio.get_running_loop()
+        if self._room_loss_deadline is None:
+            self._room_loss_deadline = loop.time() + _TEMPERATURE_LOSS_GRACE_SECONDS
+            generation = self._room_loss_generation
+            self._room_loss_handle = loop.call_later(
+                _TEMPERATURE_LOSS_GRACE_SECONDS,
+                lambda: self._async_room_loss_expired(generation),
+            )
+        return loop.time() >= self._room_loss_deadline
+
     async def _async_control(self, *, retry_start: bool = False, automatic: bool = True) -> None:
         """Apply current demand; recheck it after every awaited level write."""
         task = asyncio.current_task()
@@ -587,6 +652,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                 if getattr(self.hass, "is_running", True) is False:
                     return
                 self._clear_shutdown_after_standby()
+                room_loss_requires_shutdown = self._room_temperature_loss_requires_shutdown()
                 if self._hvac_mode != HVACMode.HEAT:
                     if self._shutdown_pending:
                         await self._turn_source_off("pending virtual Off request")
@@ -605,9 +671,10 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     return
                 temperature = self.current_temperature
                 if temperature is None:
-                    await self._turn_source_off(
-                        "room temperature feedback is unavailable or invalid"
-                    )
+                    if room_loss_requires_shutdown:
+                        await self._turn_source_off(
+                            "room temperature feedback is unavailable or invalid"
+                        )
                     return
                 if unavailable := self._source_unavailable_reason():
                     await self._turn_source_off(
@@ -681,8 +748,12 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                 mode = self.hass.states.get(self.config[CONF_RUNNING_MODE])
                 if not mode or not self._is_level_mode(mode.state):
                     return
-                if self._safety_blocked() or self.current_temperature is None:
+                if self._safety_blocked():
                     await self._turn_source_off("feedback changed during control")
+                    return
+                if self.current_temperature is None:
+                    if self._room_temperature_loss_requires_shutdown():
+                        await self._turn_source_off("feedback changed during control")
                     return
                 if not self._source_ready() or written != self._level_write_snapshot():
                     return
@@ -728,8 +799,11 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                         # the power service yields, just as for level writes.
                         if mode and self._is_level_mode(mode.state):
                             temperature = self.current_temperature
-                            if self._safety_blocked() or temperature is None:
+                            if self._safety_blocked():
                                 await self._turn_source_off("feedback changed during startup")
+                            elif temperature is None:
+                                if self._room_temperature_loss_requires_shutdown():
+                                    await self._turn_source_off("feedback changed during startup")
                             elif not self._heat_required(temperature):
                                 await self._turn_source_off("target reached during startup")
                 if not self._removed:
