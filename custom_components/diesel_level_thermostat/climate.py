@@ -139,6 +139,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._restore_cycle_pending = False
         self._restart_at_minimum = False
         self._restart_temperature: float | None = None
+        self._shutdown_confirmation_after: datetime | None = None
+        self._power_off_in_flight = False
         self._shutdown_request_finished_at: datetime | None = None
         self._shutdown_pending = False
         self._shutdown_block_reason: str | None = None
@@ -277,6 +279,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             "unavailable_reason",
             "shutdown_pending",
             "shutdown_waiting_for_start",
+            "shutdown_in_progress",
+            "shutdown_confirmation_after",
             "power_on_pending",
             "control_hvac_mode",
             "heating_cycle",
@@ -327,6 +331,12 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             "unavailable_reason": self._source_unavailable_reason()
             or ("room_temperature_invalid" if self.current_temperature is None else None),
             "shutdown_pending": self._shutdown_pending,
+            "shutdown_in_progress": self._power_off_in_flight,
+            "shutdown_confirmation_after": (
+                self._shutdown_confirmation_after.isoformat()
+                if self._shutdown_confirmation_after is not None
+                else None
+            ),
             "shutdown_waiting_for_start": self._shutdown_pending and self._power_on_pending,
             "power_on_pending": self._power_on_pending,
             "shutdown_block_reason": self._shutdown_block_reason,
@@ -355,6 +365,22 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                 restored_mode == HVACMode.OFF or waiting_for_start
             )
             self._power_on_pending = self._shutdown_pending and waiting_for_start
+            if self._shutdown_pending:
+                saved = old_state.attributes.get("shutdown_confirmation_after")
+                try:
+                    after = datetime.fromisoformat(saved) if isinstance(saved, str) else None
+                except ValueError:
+                    after = None
+                self._shutdown_confirmation_after = (
+                    after
+                    if after is not None and after.tzinfo is not None
+                    else getattr(old_state, "last_updated", None)
+                )
+                if not isinstance(self._shutdown_confirmation_after, datetime) or (
+                    self._shutdown_confirmation_after.tzinfo is None
+                ):
+                    self._shutdown_confirmation_after = datetime.now(UTC)
+
             if restored_mode in (HVACMode.HEAT, HVACMode.OFF):
                 self._hvac_mode = HVACMode(restored_mode)
             # Saved demand does not prove the physical heater is still running.
@@ -458,6 +484,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             and new_power.state == STATE_OFF
         ):
             self._clear_minimum_restart()
+        self._clear_shutdown_after_standby()
         if self._is_source_on():
             self._power_on_pending = False
             self._start_recovery_reported = False
@@ -559,6 +586,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
                     return
                 if getattr(self.hass, "is_running", True) is False:
                     return
+                self._clear_shutdown_after_standby()
                 if self._hvac_mode != HVACMode.HEAT:
                     if self._shutdown_pending:
                         await self._turn_source_off("pending virtual Off request")
@@ -734,6 +762,47 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             for reported in reports
         )
 
+    def _clear_shutdown_after_standby(self) -> None:
+        """Finish an old Off only after a later physical Standby transition."""
+        if (
+            not self._shutdown_pending
+            or self._power_on_in_flight
+            or self._power_off_in_flight
+            or self._burnoff_blocked()
+        ):
+            return
+        after = self._shutdown_confirmation_after
+        if after is None:
+            return
+        if self._start_request_finished_at is not None:
+            after = max(after, self._start_request_finished_at)
+        power = self.hass.states.get(self.config[CONF_HEATER_POWER])
+        steps = [
+            self.hass.states.get(entity_id)
+            for entity_id in self._source_telemetry
+            if entity_id.endswith("_running_step")
+        ]
+        if (
+            power is None
+            or power.state != STATE_OFF
+            or power.attributes.get("restored") is True
+            or len(steps) != 1
+            or (step := steps[0]) is None
+            or step.state != "Standby"
+            or step.attributes.get("restored") is True
+        ):
+            return
+        changed = getattr(step, "last_changed", None)
+        # A repeated state write only updates last_reported: that is liveness,
+        # not proof that a pending start/shutdown has reached Standby.
+        if not isinstance(changed, datetime) or changed.tzinfo is None or changed <= after:
+            return
+        self._power_on_pending = False
+        self._start_recovery_reported = False
+        self._shutdown_pending = False
+        self._shutdown_block_reason = None
+        self._shutdown_confirmation_after = None
+
     def _hysteresis(self) -> float | None:
         """Return the configured Celsius delta, rejecting invalid saved values."""
         value = self._finite_number(
@@ -882,6 +951,8 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         ):
             # Coalesced room/telemetry events must not repeat an accepted Off.
             return True
+        if not self._shutdown_pending:
+            self._shutdown_confirmation_after = datetime.now(UTC)
         self._shutdown_pending = True
         if not self._can_request_source_shutdown():
             self._shutdown_block_reason = (
@@ -898,12 +969,16 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         if power.state == STATE_ON:
             self._power_on_pending = False
         _LOGGER.info("Requesting source heater shutdown: %s", reason)
+        self._power_off_in_flight = True
+        self.async_write_ha_state()
         try:
             await self._call_source("switch", "turn_off", self.config[CONF_HEATER_POWER])
             self._shutdown_request_finished_at = datetime.now(UTC)
         except HomeAssistantError:
             self._shutdown_block_reason = "source_shutdown_failed"
             raise
+        finally:
+            self._power_off_in_flight = False
         # An Off state we already had before an unconfirmed start cannot
         # confirm cancellation. Keep the intent until the late On is handled.
         reported_power = self.hass.states.get(self.config[CONF_HEATER_POWER])
@@ -912,6 +987,7 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         self._shutdown_pending = (
             self._power_on_pending or not reported_power or reported_power.state != STATE_OFF
         )
+        self._clear_shutdown_after_standby()
         return True
 
     async def _call_source(self, domain: str, service: str, entity_id: str, **data: Any) -> None:
