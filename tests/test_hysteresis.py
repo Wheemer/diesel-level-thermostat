@@ -196,11 +196,12 @@ async def test_restart_ignores_saved_cycle_when_physical_heater_is_off(cycle):
     h.config["temperature_hysteresis"] = 1
     h._heating_cycle = cycle
     h.hass.states._states["fan.heater_level"] = entity("unavailable")
-    saved = entity("unavailable", **h.capability_attributes)
+    saved = entity("unavailable")
     restored = DieselLevelThermostat(h.hass, h.entry)
     restored.config["temperature_hysteresis"] = 1
     restored.async_write_ha_state = lambda: None
     restored.async_get_last_state = AsyncMock(return_value=saved)
+    restored.async_get_last_extra_data = AsyncMock(return_value=h.extra_restore_state_data)
     restored.async_on_remove = MagicMock()
     h.hass.states._states["fan.heater_level"] = entity("on", percentage=10)
     room(h, 19.5)

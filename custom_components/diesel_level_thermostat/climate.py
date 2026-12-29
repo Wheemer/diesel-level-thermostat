@@ -32,7 +32,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import (
     async_track_state_change_event,
 )
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
@@ -86,7 +86,21 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the virtual thermostat."""
-    async_add_entities([DieselLevelThermostat(hass, entry)])
+    thermostat = DieselLevelThermostat(hass, entry)
+    entry.runtime_data = thermostat
+    async_add_entities([thermostat])
+
+
+class ThermostatRestoreData(ExtraStoredData):
+    """Restore payload saved while the thermostat is available or unavailable."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        """Store the restore values."""
+        self._data = data
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable restore payload."""
+        return dict(self._data)
 
 
 class DieselLevelThermostat(ClimateEntity, RestoreEntity):
@@ -281,52 +295,6 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
         return self._source_ready() and self.current_temperature is not None
 
     @property
-    def capability_attributes(self) -> dict[str, Any]:
-        """Keep binding diagnostics visible while HA marks this entity unavailable."""
-        attributes = dict(super().capability_attributes or {})
-        diagnostics = self.extra_state_attributes
-        for key in (
-            "source_power",
-            "source_level",
-            "configured_source_level",
-            "source_mode",
-            "source_room_temperature",
-            "unavailable_reason",
-            "shutdown_pending",
-            "shutdown_waiting_for_start",
-            "shutdown_in_progress",
-            "shutdown_confirmation_after",
-            "power_on_pending",
-            "control_hvac_mode",
-            "heating_cycle",
-            "temperature_hysteresis_c",
-            "control_target_temperature",
-            "control_temperature_unit",
-            "shutdown_block_reason",
-            "last_control_error",
-        ):
-            attributes[key] = diagnostics[key]
-        attributes["source_level_candidates"] = diagnostics["source_level_candidates"]
-        attributes["source_states"] = {
-            key: {
-                "state": state.state if state else None,
-                "attributes": dict(state.attributes) if state else {},
-            }
-            for key in ("source_power", "source_level", "source_mode", "source_room_temperature")
-            if (entity_id := diagnostics[key])
-            and (state := self.hass.states.get(entity_id)) is not None
-        }
-        attributes["source_candidate_states"] = {
-            entity_id: {
-                "state": state.state if state else None,
-                "attributes": dict(state.attributes) if state else {},
-            }
-            for entity_id in diagnostics["source_level_candidates"]
-            for state in (self.hass.states.get(entity_id),)
-        }
-        return attributes
-
-    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Expose the source entities that drive this controller."""
         attributes: dict[str, Any] = {
@@ -370,26 +338,84 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             attributes["source_telemetry"] = telemetry
         return attributes
 
+    def diagnostics_snapshot(self) -> dict[str, Any]:
+        """Return live troubleshooting data, including while the entity is unavailable."""
+        diagnostics = dict(self.extra_state_attributes)
+        diagnostics["source_states"] = {
+            key: {
+                "state": state.state if state else None,
+                "attributes": dict(state.attributes) if state else {},
+            }
+            for key in ("source_power", "source_level", "source_mode", "source_room_temperature")
+            if (entity_id := diagnostics[key])
+            and (state := self.hass.states.get(entity_id)) is not None
+        }
+        diagnostics["source_candidate_states"] = {
+            entity_id: {
+                "state": state.state if state else None,
+                "attributes": dict(state.attributes) if state else {},
+            }
+            for entity_id in diagnostics["source_level_candidates"]
+            for state in (self.hass.states.get(entity_id),)
+        }
+        return diagnostics
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData:
+        """Persist control restore values independently of availability."""
+        return ThermostatRestoreData(
+            {
+                "shutdown_pending": self._shutdown_pending,
+                "shutdown_waiting_for_start": self._shutdown_pending and self._power_on_pending,
+                "shutdown_confirmation_after": (
+                    self._shutdown_confirmation_after.isoformat()
+                    if self._shutdown_confirmation_after is not None
+                    else None
+                ),
+                "control_hvac_mode": self._hvac_mode,
+                "control_target_temperature": self._target_temperature,
+                "control_temperature_unit": self._attr_temperature_unit,
+            }
+        )
+
     async def async_added_to_hass(self) -> None:
         """Restore user state and subscribe to selected source telemetry."""
         self._restore_cycle_pending = True
-        if old_state := await self.async_get_last_state():
-            restored_mode = old_state.attributes.get("control_hvac_mode", old_state.state)
-            waiting_for_start = old_state.attributes.get("shutdown_waiting_for_start") is True
-            self._shutdown_pending = old_state.attributes.get("shutdown_pending") is True and (
+        old_state = await self.async_get_last_state()
+        extra = await self.async_get_last_extra_data()
+        saved = extra.as_dict() if extra is not None else {}
+        attributes = old_state.attributes if old_state is not None else {}
+
+        def restored_value(key: str, default: Any = None) -> Any:
+            if key in saved:
+                return saved[key]
+            return attributes.get(key, default)
+
+        if old_state is not None or saved:
+            restored_mode = restored_value(
+                "control_hvac_mode", old_state.state if old_state is not None else None
+            )
+            waiting_for_start = restored_value("shutdown_waiting_for_start") is True
+            self._shutdown_pending = restored_value("shutdown_pending") is True and (
                 restored_mode == HVACMode.OFF or waiting_for_start
             )
             self._power_on_pending = self._shutdown_pending and waiting_for_start
             if self._shutdown_pending:
-                saved = old_state.attributes.get("shutdown_confirmation_after")
+                saved_after = restored_value("shutdown_confirmation_after")
                 try:
-                    after = datetime.fromisoformat(saved) if isinstance(saved, str) else None
+                    after = (
+                        datetime.fromisoformat(saved_after)
+                        if isinstance(saved_after, str)
+                        else None
+                    )
                 except ValueError:
                     after = None
                 self._shutdown_confirmation_after = (
                     after
                     if after is not None and after.tzinfo is not None
                     else getattr(old_state, "last_updated", None)
+                    if old_state is not None
+                    else None
                 )
                 if not isinstance(self._shutdown_confirmation_after, datetime) or (
                     self._shutdown_confirmation_after.tzinfo is None
@@ -401,18 +427,16 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             # Saved demand does not prove the physical heater is still running.
             self._heating_cycle = None
             restored = self._finite_number(
-                old_state.attributes.get(
-                    "control_target_temperature", old_state.attributes.get(ATTR_TEMPERATURE)
-                )
+                restored_value("control_target_temperature", attributes.get(ATTR_TEMPERATURE))
             )
-            unit = old_state.attributes.get("control_temperature_unit")
+            unit = restored_value("control_temperature_unit")
             # Legacy states did not persist the native unit. HA's displayed
             # min/max bounds identify those old C/F ranges without guessing
             # from an arbitrary target value.
             if unit is None:
                 bounds = (
-                    old_state.attributes.get("min_temp"),
-                    old_state.attributes.get("max_temp"),
+                    attributes.get("min_temp"),
+                    attributes.get("max_temp"),
                 )
                 unit = {
                     (5, 35): UnitOfTemperature.CELSIUS,
@@ -425,8 +449,9 @@ class DieselLevelThermostat(ClimateEntity, RestoreEntity):
             if restored is not None and self.min_temp <= restored <= self.max_temp:
                 self._target_temperature = restored
             elif (
-                old_state.attributes.get(ATTR_TEMPERATURE) is not None
-                or "control_target_temperature" in old_state.attributes
+                attributes.get(ATTR_TEMPERATURE) is not None
+                or "control_target_temperature" in saved
+                or "control_target_temperature" in attributes
             ):
                 self._hvac_mode = HVACMode.OFF
                 _LOGGER.warning("Invalid restored target; leaving virtual heating off")
