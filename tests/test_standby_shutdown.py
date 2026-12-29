@@ -130,7 +130,7 @@ async def test_stop_in_flight_is_visible_and_cleared_on_failure():
     started, release = asyncio.Event(), asyncio.Event()
 
     async def stop(*args, **kwargs):
-        assert h.capability_attributes["shutdown_in_progress"] is True
+        assert h.extra_state_attributes["shutdown_in_progress"] is True
         started.set()
         await release.wait()
         raise RuntimeError("test cancellation path")
@@ -151,6 +151,7 @@ async def test_restored_shutdown_boundary_retains_later_standby_confirmation():
     saved = h.extra_state_attributes
     restored, restored_services = controller()
     restored.async_get_last_state = AsyncMock(return_value=entity("off", **saved))
+    restored.async_get_last_extra_data = AsyncMock(return_value=None)
     restored.async_on_remove = MagicMock()
     restored._source_telemetry = h._source_telemetry
     restored.hass.states._states.update(h.hass.states._states)

@@ -184,6 +184,7 @@ async def test_restore_converts_persisted_native_unit(stored_unit, target, curre
     h.async_get_last_state = AsyncMock(
         return_value=entity("off", temperature=target, control_temperature_unit=stored_unit)
     )
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = lambda remove: None
     with (
         patch(
@@ -207,6 +208,7 @@ async def test_legacy_restore_uses_recorded_display_bounds():
     h.async_get_last_state = AsyncMock(
         return_value=entity("off", temperature=68, min_temp=41, max_temp=95)
     )
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = lambda remove: None
     with (
         patch(
@@ -231,6 +233,7 @@ async def test_invalid_restore_does_not_resume_heat(target):
     h.async_get_last_state = AsyncMock(
         return_value=entity("heat", temperature=target, control_temperature_unit="°C")
     )
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = lambda remove: None
     with (
         patch(
@@ -255,6 +258,7 @@ async def test_one_actual_ha_temperature_event_schedules_one_control(tmp_path):
     h.hass = HomeAssistant(str(tmp_path))
     h._hvac_mode = HVACMode.OFF
     h.async_get_last_state = AsyncMock(return_value=None)
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h._async_control = AsyncMock()
     removers = []
     h.async_on_remove = removers.append
@@ -314,6 +318,7 @@ async def test_native_restore_value_is_independent_of_display_conversion():
             "off", temperature=20, control_target_temperature=68, control_temperature_unit="°F"
         )
     )
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = lambda remove: None
     with (
         patch(
@@ -357,6 +362,7 @@ async def test_restored_heat_resumes_with_same_valid_target_and_live_feedback():
             "heat", temperature=21, control_target_temperature=21, control_temperature_unit="°C"
         )
     )
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = lambda remove: None
     with (
         patch(
@@ -388,6 +394,7 @@ async def test_heat_demand_restores_even_if_old_entity_state_was_unavailable():
             control_temperature_unit="°C",
         )
     )
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = lambda remove: None
     with (
         patch(

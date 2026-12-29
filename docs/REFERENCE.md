@@ -69,7 +69,7 @@ capabilities, rather than a heater-brand blacklist.
 Disabled controls are not silently enabled. Orphan registry rows are ignored,
 but genuinely ambiguous active controls require correction. If a configured
 source loses its required controls, setup reports the missing/disabled source
-rather than retaining unvalidated bindings. The thermostat's attributes include
+rather than retaining unvalidated bindings. Download the integration diagnostics to see
 `unavailable_reason`, both candidate states, and the selected source entity IDs
 so a missing input is visible without guessing. Source-owned burn-off
 unavailability remains a hard gate. An enabled source Burn-off Active sensor
@@ -124,8 +124,8 @@ The source integration and heater firmware remain responsible for combustion,
 altitude compensation, cooldown and hardware protections.
 
 ## Troubleshooting
-If the thermostat is unavailable, open **Developer Tools → States** and select
-its climate entity. These attributes remain visible while it is unavailable:
+If the thermostat is unavailable, download diagnostics from the integration
+page. Diagnostics remain available while the climate entity is unavailable:
 
 | Attribute | Meaning |
 |---|---|

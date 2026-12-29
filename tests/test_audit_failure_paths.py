@@ -19,8 +19,8 @@ async def test_explicit_off_reports_block_and_recovers_on_source_event():
     with pytest.raises(HomeAssistantError, match="shutdown is pending"):
         await h.async_turn_off()
     assert h.hvac_mode == HVACMode.OFF
-    assert h.capability_attributes["shutdown_pending"]
-    assert h.capability_attributes["shutdown_block_reason"] == "source_level_unavailable"
+    assert h.extra_state_attributes["shutdown_pending"]
+    assert h.extra_state_attributes["shutdown_block_reason"] == "source_level_unavailable"
     services.async_call.assert_not_awaited()
     h.hass.async_create_task = asyncio.create_task
     states["fan.heater_level"] = entity("on", percentage=40)
@@ -78,7 +78,7 @@ async def test_off_failure_remains_pending_but_never_restarts_heating():
     with pytest.raises(HomeAssistantError, match="unreachable"):
         await h.async_turn_off()
     assert h.hvac_mode == HVACMode.OFF
-    assert h.capability_attributes["shutdown_block_reason"] == "source_shutdown_failed"
+    assert h.extra_state_attributes["shutdown_block_reason"] == "source_shutdown_failed"
     services.async_call.side_effect = None
     await h._async_control()
     assert all(c.args[:2] == ("switch", "turn_off") for c in services.async_call.await_args_list)
@@ -87,6 +87,7 @@ async def test_off_failure_remains_pending_but_never_restarts_heating():
 async def test_initial_failure_retains_subscriptions_and_cancellation_propagates():
     h, _ = controller()
     h.async_get_last_state = AsyncMock(return_value=None)
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = MagicMock()
     h._async_control = AsyncMock(side_effect=HomeAssistantError("source not ready"))
     with (
@@ -124,6 +125,7 @@ async def test_real_ha_platform_keeps_entity_after_missing_startup_service(tmp_p
     h.entity_id = "climate.audit_failure"
     h._attr_device_info = None  # Core platform here; device registration has separate coverage.
     h.async_get_last_state = AsyncMock(return_value=None)
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     from homeassistant import loader
 
     loader.async_setup(hass)
@@ -195,6 +197,7 @@ async def test_pending_off_survives_restore_while_source_is_unavailable():
     restored.async_get_last_state = AsyncMock(
         return_value=SimpleNamespace(state=saved.state, attributes=saved.attributes)
     )
+    restored.async_get_last_extra_data = AsyncMock(return_value=h.extra_restore_state_data)
     restored.async_on_remove = MagicMock()
     with (
         patch(
@@ -227,7 +230,7 @@ async def test_lost_power_feedback_during_shutdown_is_not_confirmation():
     services.async_call.side_effect = send
     await h.async_turn_off()
     assert h._shutdown_pending
-    assert h.capability_attributes["unavailable_reason"] == "source_power_unavailable"
+    assert h.extra_state_attributes["unavailable_reason"] == "source_power_unavailable"
 
 
 async def test_new_heat_request_cancels_old_off_demand_without_unlocking_source():
@@ -274,6 +277,7 @@ async def test_invalid_target_in_unavailable_snapshot_never_restores_heat():
             },
         )
     )
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = MagicMock()
     with (
         patch(
@@ -334,7 +338,7 @@ async def test_delayed_start_is_shut_down_after_virtual_off():
     states = thermostat.hass.states._states
     await thermostat._async_control()
     await thermostat.async_turn_off()
-    assert thermostat.capability_attributes["shutdown_waiting_for_start"]
+    assert thermostat.extra_state_attributes["shutdown_waiting_for_start"]
 
     services.async_call.reset_mock()
     thermostat._async_source_changed(None)
@@ -389,6 +393,7 @@ async def test_shutdown_waiting_for_delayed_start_survives_restore():
     restored.async_get_last_state = AsyncMock(
         return_value=SimpleNamespace(state=saved.state, attributes=saved.attributes)
     )
+    restored.async_get_last_extra_data = AsyncMock(return_value=None)
     restored.async_on_remove = MagicMock()
     with (
         patch(

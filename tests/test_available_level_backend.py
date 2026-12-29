@@ -66,7 +66,7 @@ async def test_available_number_drives_level_and_power_without_raw_calls(source)
         ("number", "set_value", {"entity_id": "number.level", "value": 4}),
         ("switch", "turn_on", {"entity_id": "switch.heater_power"}),
     ]
-    assert h.capability_attributes["source_level"] == "number.level"
+    assert h.extra_state_attributes["source_level"] == "number.level"
 
 
 def test_new_setup_selects_available_number_and_reload_keeps_it(source):
@@ -138,9 +138,10 @@ async def test_both_unavailable_never_write_or_interfere_with_shutdown(source, s
     result = h._async_calculate_state()
     assert result.state == "unavailable"
     assert (
-        result.attributes["source_candidate_states"]["fan.heater_level"]["state"] == "unavailable"
+        h.diagnostics_snapshot()["source_candidate_states"]["fan.heater_level"]["state"]
+        == "unavailable"
     )
-    assert result.attributes["source_candidate_states"]["number.level"]["state"] == state
+    assert h.diagnostics_snapshot()["source_candidate_states"]["number.level"]["state"] == state
     await h._async_control()
     with pytest.raises(HomeAssistantError, match="shutdown is pending"):
         await h.async_turn_off()
@@ -299,6 +300,7 @@ async def test_startup_subscribes_to_absent_candidate_state_and_resumes_on_arriv
     states = h.hass.states._states
     del states["number.level"]
     h.async_get_last_state = AsyncMock(return_value=None)
+    h.async_get_last_extra_data = AsyncMock(return_value=None)
     h.async_on_remove = MagicMock()
     h.hass.async_create_task = asyncio.create_task
     callback = None
@@ -332,7 +334,7 @@ async def test_pending_off_waits_for_burnoff_and_valid_public_control(source):
     states["binary_sensor.burnoff"] = entity("on")
     with pytest.raises(HomeAssistantError, match="shutdown is pending"):
         await h.async_turn_off()
-    assert h.capability_attributes["shutdown_pending"]
+    assert h.extra_state_attributes["shutdown_pending"]
     h._async_source_changed(None)
     await h._event_task
     services.async_call.assert_not_awaited()
@@ -391,7 +393,7 @@ async def test_late_start_waits_for_burnoff_before_shutdown(source):
     h._async_source_changed(None)
     await h._event_task
     services.async_call.assert_not_awaited()
-    assert h.capability_attributes["shutdown_pending"]
+    assert h.extra_state_attributes["shutdown_pending"]
 
     states["binary_sensor.burnoff"] = entity("off")
     h._async_source_changed(None)

@@ -42,6 +42,7 @@ RUNTIME_FILES = {
     "control.py",
     "source.py",
     "level.py",
+    "diagnostics.py",
     "strings.json",
     "translations/en.json",
 }

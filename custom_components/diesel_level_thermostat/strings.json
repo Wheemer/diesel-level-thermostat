@@ -24,7 +24,7 @@
         "data_description": {
           "room_temperature": "The temperature used to decide when to start, stop, and adjust the heater level.",
           "room_temperature_offset": "A local correction in Celsius applied only by this thermostat. Use a negative value when the selected sensor reads too high.",
-          "temperature_hysteresis": "Default 0.5 starts heating 0.5 degrees below target and stops 0.5 degrees above target. Set 0 to switch at the target. A value of 1 starts heating at 1\u00b0C below target and stops at 1\u00b0C above target (1\u00b0C = 1.8\u00b0F). Between these limits, the current heating cycle is retained."
+          "temperature_hysteresis": "Heating stops at the target and restarts this many degrees below it. Default 0.5\u00b0C means a 19\u00b0C target stops at 19\u00b0C and restarts at 18.5\u00b0C."
         }
       }
     },
